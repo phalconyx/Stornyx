@@ -1,0 +1,14 @@
+# Credentials — never commit this
+.env
+
+# Container runtime state
+/data/
+
+# FileBrowser state (database + cache); config.yaml stays tracked
+/config/filebrowser/*
+!/config/filebrowser/config.yaml
+
+# OS clutter
+.DS_Store
+Thumbs.db
+*.swp

@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# ═══════════════════════════════════════════════════════════════════════════
+#  Stornyx — CLI
+#
+#      ./stornyx help
+#      ./stornyx install      install into /usr/local/bin so it can be
+#                             invoked from any directory
+#
+#  Deliberately plain Bash with no dependencies. Raspberry Pi OS Lite and
+#  minimal Armbian images do not ship `make`, and a storage server should not
+#  need a build toolchain merely to run its own commands.
+# ═══════════════════════════════════════════════════════════════════════════
+set -euo pipefail
+
+# Follow symlinks, so this stays correct when invoked from /usr/local/bin.
+SELF="${BASH_SOURCE[0]}"
+while [[ -L "$SELF" ]]; do
+  link="$(readlink "$SELF")"
+  [[ "$link" = /* ]] && SELF="$link" || SELF="$(dirname "$SELF")/$link"
+done
+readonly ROOT_DIR="$(cd "$(dirname "$SELF")" && pwd)"
+cd "$ROOT_DIR"
+
+readonly C_GRN=$'\033[0;32m' C_YEL=$'\033[0;33m' C_CYN=$'\033[0;36m'
+readonly C_DIM=$'\033[2m'    C_BLD=$'\033[1m'    C_OFF=$'\033[0m'
+
+die() { printf '\033[0;31mERR\033[0m  %s\n' "$*" >&2; exit 1; }
+
+dc() {
+  docker compose version >/dev/null 2>&1 \
+    || die "the 'docker compose' plugin is missing — apt install docker-compose-plugin"
+  docker compose "$@"
+}
+
+need_env() { [[ -f "$ROOT_DIR/.env" ]] || die ".env not found — cp .env.example .env"; }
+
+cmd_help() {
+  cat <<EOF
+${C_BLD}Stornyx${C_OFF} ${C_DIM}— home storage server${C_OFF}
+
+  ${C_CYN}stornyx <command>${C_OFF}
+
+${C_YEL}Running${C_OFF}
+  check              preflight checks, changes nothing
+  up                 preflight, then start the stack
+  down               stop the stack, leaving data untouched
+  restart [service]  restart everything, or one service
+  status             container status
+
+${C_YEL}Monitoring${C_OFF}
+  logs [service]     follow logs; omit the service for all
+  smbstatus          active SMB connections
+  shell [service]    open a shell in a container (default: samba)
+
+${C_YEL}Maintenance${C_OFF}
+  update             pull latest images, recreate, prune old ones
+  disks              list available disks
+  backup <command>   run | list | check | init | restore <snap> <dir>
+
+${C_YEL}Other${C_OFF}
+  install            symlink into /usr/local/bin (requires sudo)
+  uninstall          remove that symlink
+  help               this listing
+
+${C_DIM}Examples
+  stornyx up
+  stornyx logs samba
+  stornyx backup restore latest /tmp/restore-test${C_OFF}
+EOF
+}
+
+cmd_check()   { need_env; ./scripts/bootstrap.sh --check; }
+
+cmd_up() {
+  need_env
+  ./scripts/bootstrap.sh
+  dc up -d
+  echo
+  dc ps
+}
+
+cmd_down()    { need_env; dc down; }
+cmd_restart() { need_env; dc restart "$@"; }
+cmd_status()  { need_env; dc ps; }
+cmd_logs()    { need_env; dc logs -f --tail=100 "$@"; }
+cmd_pull()    { need_env; dc pull; }
+
+cmd_update() {
+  need_env
+  dc pull
+  dc up -d
+  docker image prune -f
+  echo
+  dc ps
+}
+
+cmd_shell() {
+  need_env
+  local svc="${1:-samba}"
+  # Images differ; Alpine-based ones do not always ship bash.
+  dc exec "$svc" /bin/bash 2>/dev/null || dc exec "$svc" /bin/sh
+}
+
+cmd_smbstatus() { need_env; dc exec samba smbstatus; }
+cmd_disks()     { sudo ./scripts/prepare-disk.sh list; }
+
+cmd_backup() {
+  need_env
+  [[ $# -gt 0 ]] || die "usage: stornyx backup <run|list|check|init|restore>"
+  ./scripts/backup.sh "$@"
+}
+
+cmd_install() {
+  local target=/usr/local/bin/stornyx
+  [[ $EUID -eq 0 ]] || die "requires root — sudo ./stornyx install"
+  ln -sf "$ROOT_DIR/stornyx" "$target"
+  chmod +x "$ROOT_DIR/stornyx"
+  printf '%s  ok%s installed at %s\n' "$C_GRN" "$C_OFF" "$target"
+  printf '     now callable from any directory: stornyx status\n'
+}
+
+cmd_uninstall() {
+  local target=/usr/local/bin/stornyx
+  [[ $EUID -eq 0 ]] || die "requires root — sudo ./stornyx uninstall"
+  [[ -L "$target" ]] || die "$target is not a Stornyx symlink — leaving it alone"
+  rm -f "$target"
+  printf '%s  ok%s symlink removed (the project itself is untouched)\n' "$C_GRN" "$C_OFF"
+}
+
+case "${1:-help}" in
+  check)              cmd_check ;;
+  up|start)           cmd_up ;;
+  down|stop)          cmd_down ;;
+  restart)            shift; cmd_restart "$@" ;;
+  status|ps)          cmd_status ;;
+  logs|log)           shift; cmd_logs "$@" ;;
+  pull)               cmd_pull ;;
+  update|upgrade)     cmd_update ;;
+  shell|sh|exec)      shift; cmd_shell "$@" ;;
+  smbstatus|who)      cmd_smbstatus ;;
+  disks|disk)         cmd_disks ;;
+  backup)             shift; cmd_backup "$@" ;;
+  install)            cmd_install ;;
+  uninstall)          cmd_uninstall ;;
+  help|-h|--help)     cmd_help ;;
+  *)                  printf 'Unknown command: %s\n\n' "$1"; cmd_help; exit 1 ;;
+esac

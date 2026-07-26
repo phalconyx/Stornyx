@@ -1,0 +1,54 @@
+# Stornyx — reverse proxy
+#
+# TLS is deliberately disabled here. The web UI is reached either over the
+# LAN or through Tailscale, and both are already private networks. Enabling
+# local TLS would only produce self-signed certificate warnings on every
+# device, with nothing gained.
+#
+# To get real certificates on the LAN later, see docs/03-remote-access.md
+# (requires a domain and DNS-01 validation, not HTTP-01).
+
+{
+	admin off
+	auto_https off
+}
+
+:80 {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options SAMEORIGIN
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+
+	# Raised so that Caddy never becomes the upload bottleneck. Large
+	# transfers belong on SMB regardless, but a browser upload should not
+	# fail at an arbitrary default.
+	request_body {
+		max_size 10GB
+	}
+
+	reverse_proxy filebrowser:80
+
+	log {
+		output stdout
+		format console
+	}
+}
+
+# ── Adding more services later ────────────────────────────────────────────
+# Two steps, both required:
+#
+#   1. Add a site block here, on its own port:
+#        :8096 {
+#            reverse_proxy jellyfin:8096
+#        }
+#
+#   2. Publish that port on the caddy service in docker-compose.yml:
+#        ports:
+#          - "8096:8096"
+#
+# Step 2 is easy to forget. Without it the block is unreachable, because
+# only the ports mapped on the container are exposed to the LAN.

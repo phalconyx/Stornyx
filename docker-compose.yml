@@ -1,0 +1,150 @@
+# ═══════════════════════════════════════════════════════════════════════════
+#  Stornyx — home storage server
+#
+#  samba is always enabled. Everything else is gated by COMPOSE_PROFILES
+#  in .env:
+#      web     → caddy + filebrowser
+#      remote  → tailscale
+#
+#  Every image here is multi-architecture (arm64 / armv7 / amd64), so this
+#  stack runs unchanged on a Raspberry Pi, an Armbian SBC, or an x86 mini PC.
+# ═══════════════════════════════════════════════════════════════════════════
+
+name: stornyx
+
+services:
+
+  # ───────────────────────────────────────────────────────────────────────
+  #  SMB/CIFS — the folder that shows up on every device
+  #
+  #  network_mode: host is required, not preferred. Discovery relies on
+  #  multicast — mDNS for macOS and Linux, WS-Discovery for Windows 11 —
+  #  which does not traverse Docker bridge networks. Without it the shares
+  #  can still be mounted by IP, but the server will never announce itself
+  #  in Explorer or Finder.
+  # ───────────────────────────────────────────────────────────────────────
+  samba:
+    image: ghcr.io/servercontainers/samba:latest
+    container_name: stornyx-samba
+    hostname: ${STORNYX_HOSTNAME:-stornyx}
+    network_mode: host
+    cap_add:
+      - CAP_NET_ADMIN            # required by wsdd2 for Windows discovery
+    environment:
+      - TZ=${TZ:-UTC}
+      # Icon shown by the macOS Finder. Change to RackMac if you do not use
+      # the TimeMachine share defined below.
+      - MODEL=TimeCapsule
+      - AVAHI_NAME=${STORNYX_HOSTNAME:-stornyx}
+      # NetBIOS is an SMBv1-era mechanism. Windows 11 uses WSD, so disable it.
+      - NETBIOS_DISABLE=1
+      - SAMBA_CONF_LOG_LEVEL=${SAMBA_LOG_LEVEL:-1}
+
+      # Accounts and groups are recreated from these variables on every
+      # container start, so there is no account state to back up.
+      - GROUP_stornyx=${STORNYX_GID:-1000}
+      - ACCOUNT_${STORNYX_USER:?set STORNYX_USER in .env}=${STORNYX_PASSWORD:?set STORNYX_PASSWORD in .env}
+      - UID_${STORNYX_USER}=${STORNYX_UID:-1000}
+      - GROUPS_${STORNYX_USER}=stornyx
+
+      # Primary share.
+      #  - vfs objects: the order `catia fruit streams_xattr` is mandatory for
+      #    macOS compatibility. `recycle` is appended so that files deleted
+      #    over SMB land in .recycle rather than disappearing — SMB clients
+      #    bypass the local Recycle Bin and Trash entirely.
+      - "SAMBA_VOLUME_CONFIG_stornyx=[Stornyx]; path=/shares/data; valid users = ${STORNYX_USER}; guest ok = no; read only = no; browseable = yes; force group = stornyx; create mask = 0664; directory mask = 0775; vfs objects = catia fruit streams_xattr recycle; recycle:repository = .recycle; recycle:keeptree = yes; recycle:versions = yes; recycle:touch = yes; recycle:exclude = *.tmp|*.part|*.crdownload"
+
+      # macOS Time Machine target. Delete this line if unused.
+      - "SAMBA_VOLUME_CONFIG_timemachine=[TimeMachine]; path=/shares/data/timemachine; valid users = ${STORNYX_USER}; guest ok = no; read only = no; browseable = yes; fruit:time machine = yes; fruit:time machine max size = ${TIMEMACHINE_MAX_SIZE:-500G}"
+    volumes:
+      - ${STORNYX_DATA:?set STORNYX_DATA in .env}:/shares/data
+    healthcheck:
+      test: ["CMD-SHELL", "pidof smbd >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+  # ───────────────────────────────────────────────────────────────────────
+  #  Web UI  (profile: web)
+  #
+  #  Caddy is the single HTTP entry point. FileBrowser deliberately
+  #  publishes no port, so Caddy is the only way to reach it, and
+  #  compression plus security headers are configured in one place rather
+  #  than per application. Adding a service later needs one Caddyfile block.
+  # ───────────────────────────────────────────────────────────────────────
+  caddy:
+    image: caddy:2-alpine
+    container_name: stornyx-caddy
+    profiles: [web]
+    networks: [stornyx]
+    ports:
+      - "${STORNYX_WEB_PORT:-8080}:80"
+    volumes:
+      - ./config/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./data/caddy/data:/data
+      - ./data/caddy/config:/config
+    depends_on:
+      - filebrowser
+    restart: unless-stopped
+
+  filebrowser:
+    image: gtstef/filebrowser:stable
+    container_name: stornyx-filebrowser
+    profiles: [web]
+    networks: [stornyx]
+    # Matched to the data owner so that files created through the web UI
+    # remain readable and writable over SMB, and vice versa.
+    user: "${STORNYX_UID:-1000}:${STORNYX_GID:-1000}"
+    cap_add:
+      - NET_BIND_SERVICE         # the image listens on :80 as a non-root user
+    volumes:
+      - ${STORNYX_DATA}:/data
+      - ./config/filebrowser:/home/filebrowser/data
+    restart: unless-stopped
+
+  # ───────────────────────────────────────────────────────────────────────
+  #  Tailscale  (profile: remote)
+  #
+  #  This is the only remote access path, and it carries any protocol rather
+  #  than HTTP alone. Because of network_mode: host the node adopts the
+  #  host's IP address, so SMB, the web UI, and SSH are all directly
+  #  reachable from other devices on the tailnet — exactly as if you were on
+  #  the home LAN, with nothing exposed to the public internet.
+  #
+  #  Subnet routing needs /dev/net/tun, NET_ADMIN, and ip_forward=1 on the
+  #  host. bootstrap.sh sets the sysctl.
+  # ───────────────────────────────────────────────────────────────────────
+  tailscale:
+    image: tailscale/tailscale:latest
+    container_name: stornyx-tailscale
+    profiles: [remote]
+    hostname: ${STORNYX_HOSTNAME:-stornyx}
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      # No `:?` guard here on purpose. Compose interpolates every service
+      # before filtering by profile, so a required-variable check would
+      # block the whole stack whenever `remote` is disabled — which is the
+      # default, and it would take Samba down with it. bootstrap.sh checks
+      # this variable instead, and only when the profile is actually active.
+      - TS_AUTHKEY=${TS_AUTHKEY:-}
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_HOSTNAME=${STORNYX_HOSTNAME:-stornyx}
+      - TS_ROUTES=${LAN_SUBNET}
+      # Userspace mode is substantially slower and cannot do subnet routing.
+      - TS_USERSPACE=false
+      # Headless server: do not let MagicDNS overwrite the host's resolv.conf.
+      - TS_ACCEPT_DNS=false
+    volumes:
+      - ./data/tailscale:/var/lib/tailscale
+    restart: unless-stopped
+
+networks:
+  stornyx:
+    name: stornyx
